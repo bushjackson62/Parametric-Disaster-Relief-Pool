@@ -176,3 +176,86 @@
 
 (define-read-only (get-disaster-submission-stats (disaster-id uint))
     (map-get? oracle-submissions { disaster-id: disaster-id }))
+
+
+(define-constant ERR_ORACLE_NOT_FOUND (err u108))
+
+(define-map oracle-stats principal {
+    total-submissions: uint,
+    accurate-submissions: uint,
+    last-submission-height: uint,
+    reputation-score: uint
+})
+
+(define-public (submit-disaster-index-with-tracking (disaster-id uint) (index-value uint))
+    (begin
+        (asserts! (default-to false (map-get? oracles tx-sender)) ERR_UNAUTHORIZED)
+        (asserts! (<= index-value u100) ERR_INVALID_THRESHOLD)
+        
+        (let ((existing-submission (map-get? disaster-indices { disaster-id: disaster-id, oracle: tx-sender }))
+              (current-data (default-to { count: u0, total-value: u0 } 
+                            (map-get? oracle-submissions { disaster-id: disaster-id }))))
+            
+            (map-set disaster-indices 
+                { disaster-id: disaster-id, oracle: tx-sender }
+                { value: index-value, timestamp: stacks-block-height })
+            
+            (if (is-none existing-submission)
+                (map-set oracle-submissions { disaster-id: disaster-id } {
+                    count: (+ (get count current-data) u1),
+                    total-value: (+ (get total-value current-data) index-value)
+                })
+                (map-set oracle-submissions { disaster-id: disaster-id } {
+                    count: (get count current-data),
+                    total-value: (+ (- (get total-value current-data) 
+                                    (get value (unwrap-panic existing-submission))) 
+                                   index-value)
+                }))
+            
+            (let ((current-stats (default-to 
+                    { total-submissions: u0, accurate-submissions: u0, last-submission-height: u0, reputation-score: u100 }
+                    (map-get? oracle-stats tx-sender)))
+                  (submission-count (get count (default-to { count: u0, total-value: u0 } 
+                                    (map-get? oracle-submissions { disaster-id: disaster-id }))))
+                  (average-index (if (> submission-count u0)
+                                 (/ (get total-value (default-to { count: u0, total-value: u0 }
+                                    (map-get? oracle-submissions { disaster-id: disaster-id }))) submission-count)
+                                 index-value))
+                  (deviation (if (> index-value average-index)
+                             (- index-value average-index)
+                             (- average-index index-value)))
+                  (is-accurate (< deviation u20)))
+                
+                (map-set oracle-stats tx-sender {
+                    total-submissions: (+ (get total-submissions current-stats) u1),
+                    accurate-submissions: (if is-accurate 
+                        (+ (get accurate-submissions current-stats) u1)
+                        (get accurate-submissions current-stats)),
+                    last-submission-height: stacks-block-height,
+                    reputation-score: (calculate-reputation-score 
+                        (+ (get total-submissions current-stats) u1)
+                        (if is-accurate 
+                            (+ (get accurate-submissions current-stats) u1)
+                            (get accurate-submissions current-stats)))
+                }))
+            
+            (let ((declared (check-and-declare-disaster disaster-id)))
+                (ok true)))))
+
+(define-private (calculate-reputation-score (total uint) (accurate uint))
+    (if (is-eq total u0)
+        u100
+        (/ (* accurate u100) total)))
+
+(define-read-only (get-oracle-stats (oracle principal))
+    (map-get? oracle-stats oracle))
+
+(define-read-only (get-oracle-reputation (oracle principal))
+    (get reputation-score (default-to 
+        { total-submissions: u0, accurate-submissions: u0, last-submission-height: u0, reputation-score: u100 }
+        (map-get? oracle-stats oracle))))
+
+(define-read-only (get-top-performing-oracle (oracle1 principal) (oracle2 principal))
+    (let ((rep1 (get-oracle-reputation oracle1))
+          (rep2 (get-oracle-reputation oracle2)))
+        (if (> rep1 rep2) oracle1 oracle2)))
